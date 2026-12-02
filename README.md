@@ -27,6 +27,8 @@ Every character is a 0.25 m cell, so walls are thin and made of many small cells
 The validator logs a `console.warn` for a single-floor map, a missing `1` or `S`, uneven rows or unknown characters.
 
 ## Notes
+- Vaulting works on any block 0.5-1.25 m high (crates, sills, what is left of a broken wall). A block at least 0.5 m deep is climbed onto and you stay on it; thinner ones are vaulted over.
+- Ladders (`L` one floor, `K` two floors): walk into one, W climbs, S descends, and at the top you hop onto the platform beside you. Maps: house, office (3 staircases, balcony and roof ladders), warehouse (2 staircases, half-height steps, dock and roof ladders).
 - Sound ring: arrows around the crosshair show where the other player's footsteps (orange), broken walls (diamond) and broken doors (bar) come from. After dying you get a replay from the killer's eyes, then your body ragdolls.
 - Weapons have premade scopes (pistol and shotgun iron sights, SMG 1.5x, rifle 2.5x, marksman 3.5x); more zoom means slower aiming. Guns are tuned weaker than before.
 - Outside walls and the fence are indestructible except a few normal-wall panels. A wrong answer shows the right answer until the guest presses Enter, and the admin sees a red warning after 3 wrong answers within a minute.

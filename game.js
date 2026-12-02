@@ -3,11 +3,12 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.m
 import { MAPS } from "./maps/index.js";
 
 // Cell types: 1 floor, 2 normal, 3 reinforced, 4 indestructible, 5 barricade, 6 crate/sill
-const COLORS = { 1: 0x2b2f36, 2: 0x9a8f80, 3: 0x6b7a8f, 4: 0x55555d, 5: 0xa0703c, 6: 0xc49a4e, 7: 0x5b4a3a, 8: 0x4a3322 };
+const COLORS = { 1: 0x2b2f36, 2: 0x9a8f80, 3: 0x6b7a8f, 4: 0x55555d, 5: 0xa0703c, 6: 0xc49a4e, 7: 0x5b4a3a, 8: 0x4a3322, 9: 0x6e5b3a };
 const dull = c => c.offsetHSL(0, -0.18, -0.02);   // slightly dulls every colour
 const CS = 0.25;      // metres per cell: walls are one cell (0.25 m) thick and built from many small cells
 const STRIDE = 13;    // grid layers per floor: 1 slab + 12 wall cells (3 m)
 const L12 = (...parts) => [1, ...parts.flatMap(([t, n]) => Array(n).fill(t))];   // slab + 12 cells, as [type, count] runs
+const RUNGS = n => [1, ...Array.from({ length: n }, (_, i) => (i % 2 ? 0 : 9))];   // ladder: slab + a rung every other cell
 // One shared legend: char -> cell types from the floor slab upward. Maps may override entries with map.legend.
 // Types: 1 floor, 2 normal wall, 3 reinforced (2 hits), 4 indestructible, 5 barricade, 6 crate/sill (vaultable), 7 frame (indestructible), 8 barricade accent
 export const LEGEND = {
@@ -18,6 +19,8 @@ export const LEGEND = {
   W: L12([6, 4], [5, 5], [7, 3]),                          // window: 1 m vaultable sill, 1.25 m barricade, frame header
   M: L12([6, 4], [8, 5], [7, 3]),                          // window mullion
   b: [1, 6, 6, 6, 6],                                      // crate, 1 m high
+  c: [1, 6, 6],                                            // low block, 0.5 m high
+  L: RUNGS(22), K: RUNGS(35),                              // ladders: up one floor / up two floors (climb with W and S)
   S: [1], 1: [1], 2: [1], "^": [1], v: [1], "<": [1], ">": [1],
 };
 const STAIRS = { "^": [0, 1], v: [0, -1], "<": [1, 0], ">": [-1, 0] };   // offset towards the downhill end
@@ -53,6 +56,7 @@ function buildGrid(map, scene) {
     if (dn) { let k = 1; while ((rows[z + dn[1] * k] || "")[x + dn[0] * k] === ch) k++; col = [1, ...Array(k).fill(4)]; }
     col.forEach((type, dy) => {
       const y = f * STRIDE + dy;
+      if (!type || y >= L) return;
       t[x + z * W + y * W * D] = type;
       if (type !== 1) cells.push([x, y, z, type]);     // floor slabs are drawn separately
     });
@@ -124,7 +128,7 @@ function buildGrid(map, scene) {
   reset();
 
   const ci = (x, y, z) => (x < 0 || z < 0 || y < 0 || x >= W || z >= D || y >= L ? -1 : x + z * W + y * W * D);
-  const solidC = (x, y, z) => (x < 0 || z < 0 || y < 0 || x >= W || z >= D ? true : y >= L ? false : t[x + z * W + y * W * D] !== 0);
+  const solidC = (x, y, z) => (x < 0 || z < 0 || y < 0 || x >= W || z >= D ? true : y >= L ? false : (t[x + z * W + y * W * D] || 9) !== 9);        // empty cells and ladder cells are not solid
   const solid = (x, y, z) => solidC(Math.floor(x / CS), Math.floor(y / CS), Math.floor(z / CS));   // metres
   return { W, D, L, t, spawn, sites, mesh, ci, solidC, solid, dmg, drop, reset };
 }
@@ -198,32 +202,34 @@ export function startGame({ role = "guest", conn = null, mapId = null, quiz = nu
   addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
 
   // Vault (Space) replaces jumping: it works at anything 0.5-1 m high (crates, sills, broken wall remnants) with free space above and a free landing spot.
-  const VAULT_TIME = 0.45, CH = Math.round(1 / CS);        // CH = cells per metre
+  const VAULT_TIME = 0.45, CH = Math.round(1 / CS), MAXH = CH + 1;     // CH = cells per metre; MAXH = tallest block you can vault (~1.25 m)
+  // Space at any roughly waist-high block (0.5-1.25 m, any type: crate, sill, what is left of a broken wall) with clear space above it.
+  // A block at least 0.5 m deep is climbed onto and you stay on top; a thinner one is vaulted over.
   function tryVault() {
     if (p.vault || !p.onGround || p.stance === 2 || !S.live) return;
-    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw), cy = Math.floor(p.y / CS);
-    const ok = d => {                                      // is there a 0.5-1 m high obstacle with clear space above it, d metres ahead?
-      const cx = Math.floor((p.x + fx * d) / CS), cz = Math.floor((p.z + fz * d) / CS);
-      let h = 0; while (h <= CH && G.solidC(cx, cy + h, cz)) h++;       // obstacle height in cells (1 cell is a step-up)
-      return h >= 2 && h <= CH && !G.solidC(cx, cy + h + 1, cz);
+    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw), cy = Math.floor(p.y / CS), x0 = p.x, z0 = p.z, y0 = p.y;
+    const height = d => {                                  // height in cells of a vaultable block d metres ahead, else 0
+      const cx = Math.floor((x0 + fx * d) / CS), cz = Math.floor((z0 + fz * d) / CS);
+      let h = 0; while (h <= MAXH && G.solidC(cx, cy + h, cz)) h++;
+      return h >= 2 && h <= MAXH && !G.solidC(cx, cy + h + 1, cz) ? h : 0;
     };
-    let d = 0.3; while (d <= 1 && !ok(d)) d += 0.1;
+    let d = 0.3; while (d <= 1 && !height(d)) d += 0.1;
     if (d > 1) return;                                     // nothing to vault over
-    let e = d; while (e < 2.5 && ok(e)) e += 0.1;           // find the far edge and land just past it
+    const h = height(d); let e = d; while (e < 2.5 && height(e)) e += 0.1;
     if (e >= 2.5) return;
-    const x0 = p.x, z0 = p.z, x1 = x0 + fx * (e + 0.45), z1 = z0 + fz * (e + 0.45);
-    p.x = x1; p.z = z1;
-    const blocked = hit(H[0]);                             // landing must fit a standing body
-    p.x = x0; p.z = z0;
-    if (blocked) return;
-    p.stance = 0; S.leanT = 0;
-    p.vault = { t: 0, x0, z0, x1, z1, y: p.y };
+    const spot = (dist, y1) => {                           // can a standing body fit there, with something to stand on?
+      p.x = x0 + fx * dist; p.z = z0 + fz * dist; p.y = y1;
+      const ok = !hit(H[0]) && G.solid(p.x, y1 - 0.1, p.z);
+      p.x = x0; p.z = z0; p.y = y0; return ok;
+    };
+    const go = (dist, rise, bump) => { p.stance = 0; S.leanT = 0; p.vault = { t: 0, x0, z0, x1: x0 + fx * dist, z1: z0 + fz * dist, y: y0, dy: rise, h: bump }; };
+    if (e - d >= 0.5 && spot(d + 0.35, y0 + h * CS)) go(d + 0.35, h * CS, 0.3);      // wide block: climb on top and stay there
+    else if (spot(e + 0.45, y0)) go(e + 0.45, 0, 1.1);                                // thin block: vault over it
   }
   function vaultStep(dt) {                     // scripted move, no collision; the player can still look around
     const v = p.vault, k = Math.min(1, (v.t += dt) / VAULT_TIME);
-    p.x = v.x0 + (v.x1 - v.x0) * k;
-    p.z = v.z0 + (v.z1 - v.z0) * k;
-    p.y = v.y + Math.sin(Math.PI * k) * 1.1;
+    p.x = v.x0 + (v.x1 - v.x0) * k; p.z = v.z0 + (v.z1 - v.z0) * k;
+    p.y = v.y + (v.dy || 0) * k + Math.sin(Math.PI * k) * (v.h ?? 1.1);
     p.vy = 0; p.sprint = false; p.onGround = false; S.rel = 0; S.ads = false;
     if (k >= 1) p.vault = null;
   }
@@ -236,8 +242,27 @@ export function startGame({ role = "guest", conn = null, mapId = null, quiz = nu
     p.x -= dx; p.z -= dz;
   }
 
+  const touches = (type, h) => {                     // does the player's box overlap a cell of this type?
+    const x1 = Math.floor((p.x + R) / CS), z1 = Math.floor((p.z + R) / CS), y1 = Math.floor((p.y + h) / CS);
+    for (let x = Math.floor((p.x - R) / CS); x <= x1; x++) for (let z = Math.floor((p.z - R) / CS); z <= z1; z++) for (let y = Math.floor(p.y / CS); y <= y1; y++) if (G.t[G.ci(x, y, z)] === type) return true;
+    return false;
+  };
+  function mountTop() {                              // at the top of a ladder: hop onto a platform next to you (facing direction first)
+    if (G.solid(p.x, p.y - 0.15, p.z)) return;
+    const x0 = p.x, z0 = p.z;
+    for (const a of [0, 1, -1, 2]) {
+      const ang = p.yaw + a * Math.PI / 2, x1 = x0 - Math.sin(ang) * 0.7, z1 = z0 - Math.cos(ang) * 0.7;
+      p.x = x1; p.z = z1;
+      const ok = !hit(H[0]) && G.solid(x1, p.y - 0.15, z1);
+      p.x = x0; p.z = z0;
+      if (ok) { p.stance = 0; p.vault = { t: 0, x0, z0, x1, z1, y: p.y, dy: 0, h: 0.25 }; return; }
+    }
+  }
+
   function walk(dt) {
-    const lv = S.live ? 1 : 0, mx = lv * ((keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0)), mz = lv * ((keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0));
+    const lv = S.live ? 1 : 0, mx = lv * ((keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+    const lad = lv && !p.vault && touches(9, H[p.stance]), climb = lad ? (keys.KeyW ? 1 : keys.KeyS && !p.onGround ? -1 : 0) : 0;   // on a ladder W and S climb
+    const mz = climb ? 0 : lv * ((keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0));
     const moving = mx || mz; S.mv = moving ? 1 : 0;
 
     // Sprinting stands the player up first; if there is no room, no sprint.
@@ -252,9 +277,12 @@ export function startGame({ role = "guest", conn = null, mapId = null, quiz = nu
     S.kx *= 1 - dt * 4; S.kz *= 1 - dt * 4;      // grenade knockback decays
     slide(dx, 0); slide(0, dz);                  // axes resolved separately so walls slide
 
-    p.vy -= GRAVITY * dt;
+    if (climb) p.vy = climb > 0 ? 1.8 : -2.2;          // no gravity while climbing
+    else if (lad && !p.onGround) p.vy = 0;           // hanging on the ladder
+    else p.vy -= GRAVITY * dt;
     p.y += p.vy * dt;
     if (hit(H[p.stance])) { p.y -= p.vy * dt; p.onGround = p.vy < 0; p.vy = 0; } else p.onGround = false;
+    if (climb > 0 && !p.onGround) mountTop();
     if (p.y < -10) { p.x = sx; p.y = sy; p.z = sz; p.vy = 0; }
 
   }
